@@ -1,0 +1,19 @@
+{
+  "name": "local-executor-plugin",
+  "version": "1.1.0",
+  "description": "Claude Code plugin: delegate mechanical coding work to local models (OpenCode, LM Studio, Apple MLX)",
+  "main": "server/server.mjs",
+  "scripts": {
+    "test": "node server/test/smoke.mjs",
+    "start": "node server/server.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.25.76"
+  },
+  "private": true,
+  "type": "module"
+}

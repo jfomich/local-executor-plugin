@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "local-executor",
+  "displayName": "Local Executor",
+  "version": "1.1.0",
+  "description": "Keep Claude as the orchestrator; delegate mechanical, well-specified coding work to local models via OpenCode, LM Studio, or Apple MLX (mlx-lm). Ships the MCP server, a delegation-policy skill, a verifier subagent, and a post-delegation git-diff hook.",
+  "author": { "name": "John" },
+  "license": "MIT",
+  "keywords": ["local-llm", "mlx", "lm-studio", "opencode", "delegation", "apple-silicon"],
+  "userConfig": {
+    "lmstudio_model": {
+      "type": "string",
+      "title": "LM Studio model id",
+      "description": "Model id as reported by LM Studio's /v1/models (e.g. openai/gpt-oss-120b). Leave blank to use the first loaded model.",
+      "default": "openai/gpt-oss-120b"
+    },
+    "opencode_model": {
+      "type": "string",
+      "title": "OpenCode model ref",
+      "description": "provider/model OpenCode should run on, e.g. lmstudio/openai/gpt-oss-120b or mlx/<model>. Must match your opencode.json providers.",
+      "default": "lmstudio/openai/gpt-oss-120b"
+    },
+    "mlx_base_url": {
+      "type": "string",
+      "title": "MLX server URL",
+      "description": "Base URL of mlx_lm.server's OpenAI-compatible endpoint.",
+      "default": "http://127.0.0.1:8080/v1"
+    },
+    "mlx_model": {
+      "type": "string",
+      "title": "Default MLX model",
+      "description": "HF repo (e.g. mlx-community/…) or local path used by mlx_server start and delegate_to_mlx when no model is given. Leave blank to use whatever the server was started with.",
+      "default": ""
+    }
+  }
+}

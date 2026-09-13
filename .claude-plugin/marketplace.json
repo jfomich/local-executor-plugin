@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "local-executor-plugin",
+  "description": "John's Claude Code plugins for orchestrating local models (OpenCode, LM Studio, Apple MLX)",
+  "owner": { "name": "John" },
+  "plugins": [
+    {
+      "name": "local-executor",
+      "description": "Delegate mechanical coding work to local models via OpenCode, LM Studio, or Apple MLX — MCP server + delegation skill + verifier agent + git-diff hook",
+      "source": "./plugins/local-executor",
+      "category": "development",
+      "keywords": ["local-llm", "mlx", "lm-studio", "opencode"]
+    }
+  ]
+}

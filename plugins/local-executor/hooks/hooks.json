@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "mcp__plugin_local-executor_exec__delegate_to_opencode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}\"/scripts/verify-diff.mjs",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
