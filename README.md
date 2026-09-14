@@ -28,12 +28,13 @@ See [plugins/local-executor/README.md](plugins/local-executor/README.md) for set
 plugins/local-executor/
   .claude-plugin/plugin.json        ← plugin manifest + userConfig prompts
   .mcp.json                         ← bundled MCP server (key: "exec")
-  server/server.mjs                 ← the MCP server (7 tools)
+  server/server.mjs                 ← the MCP server (8 tools)
   server/test/smoke.mjs             ← end-to-end smoke test
   skills/local-delegation/SKILL.md  ← delegation policy (auto-loads)
   agents/local-executor.md          ← verifier subagent
-  hooks/hooks.json                  ← PostToolUse → scripts/verify-diff.mjs
-  scripts/verify-diff.mjs           ← git status/diffstat back into context
+  commands/{on,off,stats}.md        ← /local-executor:on|off|stats
+  hooks/hooks.json                  ← SessionStart, PreToolUse gate, PostToolUse diff
+  scripts/                          ← hook + command scripts, shared state/ledger libs
 ```
 
 ## License

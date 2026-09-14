@@ -4,10 +4,12 @@ Claude Code stays the orchestrator (planning, specs, review). This plugin gives 
 
 | Component | What it does |
 |---|---|
-| **MCP server** (`server/server.mjs`) | 7 tools bridging Claude Code to OpenCode, LM Studio, and Apple MLX (`mlx-lm`) |
+| **MCP server** (`server/server.mjs`) | 8 tools bridging Claude Code to OpenCode, LM Studio, and Apple MLX (`mlx-lm`) |
 | **Skill** `local-delegation` | The delegation policy — when to hand off, which backend, how to write the spec, how to verify. Loads automatically when relevant. |
 | **Agent** `local-executor` | A Sonnet subagent that runs the full spec → delegate → verify → report loop in its own context, so executor output never floods the main window |
-| **Hook** `PostToolUse` | After every `delegate_to_opencode` call, injects `git status` + `git diff --stat` for the directory the executor touched |
+| **Hooks** | `PostToolUse`: after every `delegate_to_opencode` call, injects `git status` + `git diff --stat` for the directory the executor touched. `PreToolUse`: refuses `delegate_to_*` while the session switch is off. `SessionStart`: resets the switch to on for each fresh session |
+| **Commands** | `/local-executor:off` and `/local-executor:on` — session switch. `/local-executor:stats` — token ledger |
+| **Token ledger** | Every delegation is logged; each result ends with a running session total; `local_stats` / `/local-executor:stats` print the breakdown |
 
 ## Backends
 
@@ -16,7 +18,8 @@ Claude Code stays the orchestrator (planning, specs, review). This plugin gives 
 | **OpenCode** | `delegate_to_opencode` | The agentic executor. `opencode run` headlessly in a directory on a local model — it actually edits files and runs commands. |
 | **LM Studio** | `delegate_to_lmstudio`, `lmstudio_models` | One completion from LM Studio's OpenAI-compatible server (`localhost:1234/v1`). Pure text in/out. |
 | **MLX** | `delegate_to_mlx`, `mlx_models`, `mlx_server` | Same contract as LM Studio but straight against `mlx-lm`. `mlx_server` starts/stops a managed `mlx_lm.server`; `delegate_to_mlx` has a `mode: "cli"` that runs `mlx_lm.generate` directly with no server. |
-| — | `local_status` | What's reachable right now and which models each backend exposes. |
+| — | `local_status` | What's reachable right now, which models each backend exposes, and whether delegation is on for this session. |
+| — | `local_stats` | Token ledger for this session (`scope: "all"` for the persisted history). |
 
 ## Prerequisites (macOS, Apple Silicon)
 
@@ -88,6 +91,26 @@ Then `delegate_to_opencode` accepts `model: "lmstudio/openai/gpt-oss-120b"` or `
 - `mode: "cli"` (`mlx_lm.generate --prompt -`) needs no server but reloads the model on every call. Fine for a one-off; use the server for anything repeated.
 - Override the binaries with `MLX_SERVER_BIN` / `MLX_GENERATE_BIN` if they aren't on the PATH Claude Code sees (e.g. a venv: `/path/to/venv/bin/mlx_lm.server`).
 
+## Session switch
+
+`/local-executor:off` writes a flag file in the plugin's data directory; `/local-executor:on` removes it. While the flag exists, the MCP server refuses every `delegate_to_*` call **and** a `PreToolUse` hook denies them at the harness level, so Claude can't delegate by accident. A `SessionStart` hook clears the flag on `startup` and `/clear` (not on resume), so "off" lasts one session. The flag is per-user, not per-session: two concurrent Claude Code sessions share it.
+
+Use it for days when the local machine is busy with something else, or when you want Claude doing everything itself. For a one-off, just saying "don't delegate this" works too — the skill is judgment-based.
+
+## Token ledger
+
+What it measures, and what it doesn't:
+
+| Figure | Meaning | Source |
+|---|---|---|
+| **handled locally** | prompt + completion tokens the local model processed | Exact: LM Studio and `mlx_lm.server` return `usage`; `mlx_lm.generate` prints token stats. **Estimated** (chars ÷ 4): OpenCode, which doesn't expose usage through `opencode run` |
+| **returned to Claude** | tokens that actually came back into Claude's context (the tool result text) | chars ÷ 4 |
+| **net kept out** | handled locally − returned | derived |
+
+"Net" approximates what Claude would otherwise have spent reading those files and writing that output itself. It is not a measured counterfactual — Claude might have done it in fewer tokens, or many more after a retry — so treat it as headroom saved against your rate limit, not an invoice.
+
+Every `delegate_to_*` result ends with the running session line. `local_stats` (tool) and `/local-executor:stats` (command, reads `ledger.jsonl` in the data dir) give the per-tool breakdown and all-time totals. Delete the ledger file to reset history.
+
 ## Configuration reference
 
 Set via the plugin's `userConfig` prompts, or as env vars in `.mcp.json` when running from `--plugin-dir`:
@@ -99,7 +122,8 @@ Set via the plugin's `userConfig` prompts, or as env vars in `.mcp.json` when ru
 | `MLX_BASE_URL` | `http://127.0.0.1:8080/v1` | `mlx_lm.server` endpoint (host/port also used by `mlx_server start`) |
 | `MLX_MODEL` | server's loaded model | Default model for `delegate_to_mlx` and `mlx_server start` |
 | `MLX_SERVER_BIN` / `MLX_GENERATE_BIN` | `mlx_lm.server` / `mlx_lm.generate` | Binaries from `mlx-lm` |
-| `MLX_STATE_DIR` | `$TMPDIR/local-executor` | Where the managed server's pid + log go |
+| `LOCAL_EXEC_STATE_DIR` | `$CLAUDE_PLUGIN_DATA`, else `$TMPDIR/local-executor` | Session flag, `ledger.jsonl`, and the managed MLX server's pid + log |
+| `MLX_STATE_DIR` | `<state dir>/mlx` | Override for the managed server's pid + log location |
 | `OPENCODE_BIN` | `opencode` | |
 | `OPENCODE_MODEL` | — | Default `provider/model` for `delegate_to_opencode` |
 | `OPENCODE_ATTACH_URL` | — | Reuse a warm `opencode serve` (e.g. `http://localhost:4096`) to skip cold boots |
@@ -109,6 +133,7 @@ Set via the plugin's `userConfig` prompts, or as env vars in `.mcp.json` when ru
 - **Every executor result ends with a verification reminder, and the hook makes the diff visible.** The executor is the smaller model; the orchestrator's job is to check it.
 - Returns are capped at ~60k chars (tail-truncated) so a chatty executor can't flood the orchestrator's context. Use `output_file` for big generations.
 - Timeouts: text tools default 600s, OpenCode 900s, MLX server startup 300s. Raise per call for large jobs.
+- The `/local-executor:on|off|stats` commands run a bundled script via the `!` bash-preprocessing syntax; if your Claude Code version doesn't expand it, the command text tells Claude to run the same script itself.
 - Hook matcher and agent tool names use the plugin-scoped form `mcp__plugin_local-executor_exec__<tool>`. If you rename the plugin or the `exec` server key in `.mcp.json`, update `hooks/hooks.json`.
 
 ## Test
@@ -117,4 +142,4 @@ Set via the plugin's `userConfig` prompts, or as env vars in `.mcp.json` when ru
 npm test
 ```
 
-Spins up fake LM Studio and MLX endpoints plus fake `opencode` / `mlx_lm.server` / `mlx_lm.generate` binaries, drives all seven tools over real MCP stdio (including the managed-server start/status/stop lifecycle), and runs the `PostToolUse` hook script against a throwaway git repo. No models needed.
+Spins up fake LM Studio and MLX endpoints plus fake `opencode` / `mlx_lm.server` / `mlx_lm.generate` binaries, drives all eight tools over real MCP stdio (managed-server lifecycle, session switch, ledger), and exercises every hook and command script (`verify-diff`, `delegation-gate`, `session-start`, `toggle`, `stats`) with real hook payloads and a throwaway git repo. No models needed.

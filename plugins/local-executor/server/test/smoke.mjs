@@ -9,7 +9,8 @@
  */
 import http from "node:http";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, writeFile, chmod, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, writeFile, chmod, mkdtemp, rm, readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,7 @@ const MLX_PORT = 41235;
 const MLX_MANAGED_PORT = 41236;
 
 const tmp = await mkdtemp(path.join(os.tmpdir(), "local-exec-smoke-"));
+const stateDir = path.join(tmp, "state");
 const fakebin = path.join(tmp, "bin");
 await mkdir(fakebin, { recursive: true });
 
@@ -94,7 +96,7 @@ const child = spawn("node", [serverPath], {
     PATH: `${fakebin}:${process.env.PATH}`,
     LMSTUDIO_BASE_URL: `http://127.0.0.1:${LMS_PORT}/v1`,
     MLX_BASE_URL: `http://127.0.0.1:${MLX_MANAGED_PORT}/v1`, // start unreachable; mlx_server start brings it up
-    MLX_STATE_DIR: path.join(tmp, "state"),
+    LOCAL_EXEC_STATE_DIR: stateDir,
     OPENCODE_MODEL: "lmstudio/openai/gpt-oss-120b",
     LMSTUDIO_MODEL: "",
     MLX_MODEL: "",
@@ -135,7 +137,7 @@ notify("notifications/initialized", {});
 
 const tools = await rpc("tools/list", {});
 const names = tools.result.tools.map((t) => t.name).sort();
-const expected = ["delegate_to_lmstudio", "delegate_to_mlx", "delegate_to_opencode", "lmstudio_models", "local_status", "mlx_models", "mlx_server"];
+const expected = ["delegate_to_lmstudio", "delegate_to_mlx", "delegate_to_opencode", "lmstudio_models", "local_stats", "local_status", "mlx_models", "mlx_server"];
 check("tools/list", JSON.stringify(names) === JSON.stringify(expected), names.join(", "));
 
 // LM Studio
@@ -143,6 +145,7 @@ let r = await call("lmstudio_models");
 check("lmstudio_models", !r.isError && r.text.includes("bonsai-27b"), r.text.replace(/\n/g, " | "));
 r = await call("delegate_to_lmstudio", { task: "Say hi", files: [path.join(pluginRoot, "package.json")] });
 check("delegate_to_lmstudio (first loaded model, files inlined)", !r.isError && r.text.includes("LMS(openai/gpt-oss-120b)"), r.text.split("\n")[0]);
+check("ledger footer on result (exact usage)", r.text.includes("📊 Session: 1 delegation ·") && r.text.includes("~15 tokens handled locally") && !r.text.includes("estimated"), r.text.split("\n").at(-1));
 const outFile = path.join(tmp, "out", "result.txt");
 r = await call("delegate_to_lmstudio", { task: "write it", model: "bonsai-27b", output_file: outFile });
 check("delegate_to_lmstudio output_file", !r.isError && r.text.startsWith("Wrote ") && r.text.includes(outFile), r.text.split("\n")[0]);
@@ -150,6 +153,7 @@ check("delegate_to_lmstudio output_file", !r.isError && r.text.startsWith("Wrote
 // OpenCode
 r = await call("delegate_to_opencode", { task: "do the thing", directory: tmp, timeout_sec: 30 });
 check("delegate_to_opencode", !r.isError && r.text.includes("FAKE-OPENCODE args: run -m lmstudio/openai/gpt-oss-120b do the thing"), r.text.split("\n")[0]);
+check("opencode marks ledger as estimated", r.text.includes("(some figures estimated)"), r.text.split("\n").at(-1));
 r = await call("delegate_to_opencode", { task: "x", directory: "/nope/nope" });
 check("delegate_to_opencode bad dir → isError", r.isError, r.text);
 
@@ -162,6 +166,7 @@ check("mlx_server status (down)", !r.isError && r.text.includes("NOT reachable")
 // MLX: cli mode (no server)
 r = await call("delegate_to_mlx", { task: "Convert this", mode: "cli", model: "mlx-community/fake-4bit", timeout_sec: 30 });
 check("delegate_to_mlx mode=cli parses mlx_lm.generate output", !r.isError && r.text.includes("GEN-CLI(model=mlx-community/fake-4bit)") && !r.text.includes("Peak memory"), r.text.replace(/\n/g, " | "));
+check("delegate_to_mlx cli reads exact token stats", r.text.includes("(12 in / 8 out"), r.text.split("\n")[0]);
 r = await call("delegate_to_mlx", { task: "x", mode: "cli" });
 check("delegate_to_mlx cli without model → isError", r.isError && r.text.includes("needs a `model`"), r.text.split("\n")[0]);
 
@@ -184,6 +189,30 @@ check("mlx_server status (down again)", !r.isError && r.text.includes("NOT reach
 // Point the server at the always-up fake MLX endpoint via a second instance? Simpler: local_status covers both.
 r = await call("local_status");
 check("local_status", !r.isError && r.text.includes("✅ LM Studio") && r.text.includes("❌ MLX") && r.text.includes("✅ OpenCode"), r.text.replace(/\n/g, " | "));
+
+// Session switch: flag file → server refuses; local_status reflects it
+await mkdir(stateDir, { recursive: true });
+await writeFile(path.join(stateDir, "delegation.off"), "off\n");
+r = await call("delegate_to_lmstudio", { task: "blocked?" });
+check("gate: delegate_to_lmstudio refused while OFF", r.isError && r.text.includes("OFF for this session"), r.text.split("\n")[0]);
+r = await call("delegate_to_opencode", { task: "blocked?", directory: tmp });
+check("gate: delegate_to_opencode refused while OFF", r.isError && r.text.includes("OFF"), r.text.split("\n")[0]);
+r = await call("local_status");
+check("local_status shows OFF", r.text.includes("⛔ Delegation: OFF"), r.text.split("\n")[0]);
+await rm(path.join(stateDir, "delegation.off"));
+r = await call("delegate_to_lmstudio", { task: "unblocked" });
+check("gate: works again after flag removed", !r.isError && r.text.includes("LMS("), r.text.split("\n")[0]);
+
+// Ledger
+r = await call("local_stats");
+check("local_stats session", !r.isError && /delegations: \d+/.test(r.text) && r.text.includes("by tool:") && r.text.includes("delegate_to_opencode") && r.text.includes("(est.)"), r.text.replace(/\n/g, " | ").slice(0, 160));
+const ledgerLines = (await readFile(path.join(stateDir, "ledger.jsonl"), "utf8")).trim().split("\n");
+const ledgerN = Number(r.text.match(/delegations: (\d+)/)[1]);
+check("ledger.jsonl has one line per delegation", ledgerLines.length === ledgerN, `${ledgerLines.length} lines vs ${ledgerN} reported`);
+const first = JSON.parse(ledgerLines[0]);
+check("ledger entry shape", first.tool === "delegate_to_lmstudio" && first.local_prompt === 10 && first.local_completion === 5 && first.estimated === false && typeof first.returned_tokens === "number", JSON.stringify(first));
+r = await call("local_stats", { scope: "all" });
+check("local_stats all", !r.isError && r.text.includes("All time (1 session)") && r.text.includes("(current)"), r.text.split("\n")[0]);
 
 child.kill();
 fakeLms.close();
@@ -214,6 +243,26 @@ check("verify-diff hook emits additionalContext with status + diffstat", ctx.inc
 
 const noopOut = execFileSync("node", [hookPath], { input: JSON.stringify({ tool_name: "Read", tool_input: {} }) }).toString();
 check("verify-diff hook is silent for other tools", noopOut.trim() === "", JSON.stringify(noopOut));
+
+/* ---------- toggle / gate / session-start / stats scripts ---------- */
+const scriptEnv = { ...process.env, LOCAL_EXEC_STATE_DIR: stateDir };
+const runScript = (name, input = "") => execFileSync("node", [path.join(pluginRoot, "scripts", name)], { input, env: scriptEnv }).toString();
+const gateInput = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "mcp__plugin_local-executor_exec__delegate_to_mlx", tool_input: {} });
+
+check("toggle off", runScript("toggle.mjs", "").length > 0 && execFileSync("node", [path.join(pluginRoot, "scripts", "toggle.mjs"), "off"], { env: scriptEnv }).toString().includes("OFF"));
+let gate = runScript("delegation-gate.mjs", gateInput);
+let gateJson = null; try { gateJson = JSON.parse(gate); } catch {}
+check("gate hook denies while OFF", gateJson?.hookSpecificOutput?.permissionDecision === "deny" && gateJson.hookSpecificOutput.permissionDecisionReason.includes("/local-executor:on"), gate.slice(0, 120));
+check("gate hook ignores other tools", runScript("delegation-gate.mjs", JSON.stringify({ tool_name: "Bash" })).trim() === "");
+let ss = runScript("session-start.mjs", JSON.stringify({ hook_event_name: "SessionStart", source: "resume" }));
+check("session-start on resume warns while OFF, keeps flag", ss.includes("OFF") && existsSync(path.join(stateDir, "delegation.off")), ss.slice(0, 80));
+ss = runScript("session-start.mjs", JSON.stringify({ hook_event_name: "SessionStart", source: "startup" }));
+check("session-start on startup clears flag silently", ss.trim() === "" && !existsSync(path.join(stateDir, "delegation.off")), JSON.stringify(ss));
+gate = runScript("delegation-gate.mjs", gateInput);
+check("gate hook silent when ON", gate.trim() === "", JSON.stringify(gate));
+check("toggle on/status", execFileSync("node", [path.join(pluginRoot, "scripts", "toggle.mjs"), "on"], { env: scriptEnv }).toString().includes("ON") && runScript("toggle.mjs").includes("🟢"));
+const statsOut = runScript("stats.mjs");
+check("stats.mjs prints latest + all time", statsOut.includes("Latest session (") && statsOut.includes("All time (1 session)") && statsOut.includes("delegate_to_mlx"), statsOut.split("\n")[0]);
 
 await rm(tmp, { recursive: true, force: true });
 

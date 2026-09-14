@@ -19,7 +19,7 @@ Keep it yourself when:
 - The refactor needs cross-file reasoning about *why* code is shaped the way it is.
 - The user's request is still ambiguous — resolve that first, then delegate.
 
-If unsure what's running, call `local_status` first.
+If unsure what's running, call `local_status` first — it also shows whether delegation is switched **on or off for this session**. If it says OFF (the user ran `/local-executor:off`), do the work yourself and don't call `delegate_to_*` tools; a PreToolUse hook will refuse them anyway.
 
 ## 2. Pick the backend
 
@@ -60,6 +60,10 @@ After `delegate_to_opencode`, a hook injects `git status` + `git diff --stat`. T
 
 After `delegate_to_lmstudio` / `delegate_to_mlx` with `output_file`, read the file before using it.
 
-## 5. Keep the main context clean
+## 5. Token accounting
+
+Every delegation result ends with a running session line (`📊 Session: N delegations · ~X tokens handled locally · ~Y returned to Claude · net ≈ Z …`). LM Studio / MLX figures are exact from the backend's usage; OpenCode's are estimated. Mention the net saving to the user when a delegation finishes — one line, no ceremony. `local_stats` (or `/local-executor:stats`) gives the per-tool breakdown and all-time totals.
+
+## 6. Keep the main context clean
 
 For a large or multi-step delegation, hand the whole loop (spec → delegate → verify → summarize) to the `local-executor` subagent so the executor's output never lands in your context. You get back a short report and a diff summary.

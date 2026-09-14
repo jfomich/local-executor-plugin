@@ -7,28 +7,36 @@
  *   OpenCode  (agentic — edits files, runs commands)      delegate_to_opencode
  *   LM Studio (OpenAI-compatible server, :1234)          delegate_to_lmstudio, lmstudio_models
  *   MLX       (mlx-lm's OpenAI-compatible server, :8080) delegate_to_mlx, mlx_models, mlx_server
- *   Status    (what's reachable right now)               local_status
+ *   Status    (what's reachable / what was saved)        local_status, local_stats
+ *
+ * Session switch: if <state dir>/delegation.off exists (written by /local-executor:off), every
+ * delegate_to_* tool refuses. The PreToolUse hook enforces the same flag at the harness level.
+ *
+ * Token ledger: every delegation is recorded (exact usage where the backend reports it) and
+ * each result ends with a running session total. `local_stats` prints the breakdown.
  *
  * Config (env, all optional — the plugin's userConfig fills these in):
- *   LMSTUDIO_BASE_URL   default http://localhost:1234/v1
- *   LMSTUDIO_MODEL      default: first model returned by /v1/models
- *   MLX_BASE_URL        default http://127.0.0.1:8080/v1   (mlx_lm.server)
- *   MLX_MODEL           default: whatever mlx_lm.server was started with
- *   MLX_SERVER_BIN      default "mlx_lm.server"   (pip/uv install mlx-lm)
- *   MLX_GENERATE_BIN    default "mlx_lm.generate"
- *   MLX_STATE_DIR       where the managed mlx_lm.server pid + log live (default $TMPDIR/local-executor)
- *   OPENCODE_MODEL      default model ref for opencode, e.g. lmstudio/openai/gpt-oss-120b or mlx/<model>
- *   OPENCODE_BIN        default "opencode"
- *   OPENCODE_ATTACH_URL optional, e.g. http://localhost:4096 (reuses a warm `opencode serve`)
+ *   LMSTUDIO_BASE_URL     default http://localhost:1234/v1
+ *   LMSTUDIO_MODEL        default: first model returned by /v1/models
+ *   MLX_BASE_URL          default http://127.0.0.1:8080/v1   (mlx_lm.server)
+ *   MLX_MODEL             default: whatever mlx_lm.server was started with
+ *   MLX_SERVER_BIN        default "mlx_lm.server"   (pip/uv install mlx-lm)
+ *   MLX_GENERATE_BIN      default "mlx_lm.generate"
+ *   LOCAL_EXEC_STATE_DIR  flag + ledger + managed-server pid/log (default CLAUDE_PLUGIN_DATA, else $TMPDIR/local-executor)
+ *   MLX_STATE_DIR         override for the mlx pid/log dir (default <state dir>/mlx)
+ *   OPENCODE_MODEL        default model ref for opencode, e.g. lmstudio/openai/gpt-oss-120b or mlx/<model>
+ *   OPENCODE_BIN          default "opencode"
+ *   OPENCODE_ATTACH_URL   optional, e.g. http://localhost:4096 (reuses a warm `opencode serve`)
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { readFile, writeFile, stat, mkdir, unlink, open } from "node:fs/promises";
+import { readFile, writeFile, appendFile, stat, mkdir, unlink, open } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import path from "node:path";
-import os from "node:os";
+import { stateDir, offFlagPath, ledgerPath } from "../scripts/lib/state.mjs";
+import { estTokens, summarize, footer, formatSummary, readLedger, groupBySession } from "../scripts/lib/ledger.mjs";
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
@@ -36,8 +44,12 @@ import os from "node:os";
 
 const env = (k, d = null) => {
   const v = process.env[k];
-  return v == null || v.trim() === "" ? d : v.trim();
+  return v == null || v.trim() === "" || v.includes("${") ? d : v.trim();
 };
+
+const STATE_DIR = stateDir();
+const OFF_FLAG = offFlagPath();
+const LEDGER_FILE = ledgerPath();
 
 const BACKENDS = {
   lmstudio: {
@@ -67,7 +79,7 @@ const OPENCODE = {
 const MLX = {
   serverBin: env("MLX_SERVER_BIN", "mlx_lm.server"),
   generateBin: env("MLX_GENERATE_BIN", "mlx_lm.generate"),
-  stateDir: env("MLX_STATE_DIR", path.join(os.tmpdir(), "local-executor")),
+  stateDir: env("MLX_STATE_DIR", path.join(STATE_DIR, "mlx")),
 };
 MLX.pidFile = path.join(MLX.stateDir, "mlx-server.pid");
 MLX.logFile = path.join(MLX.stateDir, "mlx-server.log");
@@ -84,6 +96,43 @@ const errText = (t) => ({ isError: true, content: [{ type: "text", text: t }] })
 function tail(s, n = MAX_RETURN_CHARS) {
   if (s.length <= n) return s;
   return `[... truncated ${s.length - n} chars ...]\n` + s.slice(-n);
+}
+
+/** Session switch — refuse delegation while the off-flag exists. */
+async function delegationGate() {
+  try {
+    await stat(OFF_FLAG);
+    return errText(
+      `Local delegation is OFF for this session (flag: ${OFF_FLAG}). ` +
+        `Do the task yourself, or ask the user to run /local-executor:on.`
+    );
+  } catch {
+    return null;
+  }
+}
+
+/* ---- token ledger ---- */
+const SESSION_ID = new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_").slice(0, 19);
+const sessionEntries = [];
+
+async function record(entry) {
+  const e = { ts: new Date().toISOString(), session: SESSION_ID, ...entry };
+  sessionEntries.push(e);
+  try {
+    await mkdir(STATE_DIR, { recursive: true });
+    await appendFile(LEDGER_FILE, JSON.stringify(e) + "\n", "utf8");
+  } catch (err) {
+    console.error(`local-executor: could not write ledger: ${err.message}`);
+  }
+  return footer(summarize(sessionEntries));
+}
+
+/** Append the running session total to a tool result and log the delegation. */
+async function withLedger(res, meta) {
+  const body = res.content[0].text;
+  const foot = await record({ ...meta, returned_tokens: estTokens(body) });
+  res.content[0].text = `${body}\n\n${foot}`;
+  return res;
 }
 
 async function apiFetch(backend, route, init = {}, timeoutMs = 15_000) {
@@ -148,7 +197,7 @@ async function finishCompletion({ modelLabel, completion, usage, output_file }) 
 }
 
 /** One chat completion against an OpenAI-compatible backend (LM Studio or mlx_lm.server). */
-async function completeViaServer(backend, { task, files, system, model, temperature, max_tokens, output_file, timeout_sec }) {
+async function completeViaServer(backend, toolName, { task, files, system, model, temperature, max_tokens, output_file, timeout_sec }) {
   const modelId = await resolveModel(backend, model);
   const userContent = await buildUserContent(task, files);
 
@@ -159,16 +208,29 @@ async function completeViaServer(backend, { task, files, system, model, temperat
   const body = { model: modelId, messages, temperature: temperature ?? 0.2, stream: false };
   if (max_tokens) body.max_tokens = max_tokens;
 
+  const started = Date.now();
   const data = await apiFetch(
     backend,
     "/chat/completions",
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
     (timeout_sec ?? 600) * 1000
   );
+  const seconds = (Date.now() - started) / 1000;
 
   const completion = data?.choices?.[0]?.message?.content ?? "";
-  const usage = data?.usage ? ` (${data.usage.prompt_tokens} in / ${data.usage.completion_tokens} out)` : "";
-  return finishCompletion({ modelLabel: `${backend.key}:${modelId}`, completion, usage, output_file });
+  const u = data?.usage;
+  const exact = Number.isFinite(u?.prompt_tokens) && Number.isFinite(u?.completion_tokens);
+  const usage = exact ? ` (${u.prompt_tokens} in / ${u.completion_tokens} out)` : "";
+
+  const res = await finishCompletion({ modelLabel: `${backend.key}:${modelId}`, completion, usage, output_file });
+  return withLedger(res, {
+    tool: toolName,
+    model: `${backend.key}:${modelId}`,
+    local_prompt: exact ? u.prompt_tokens : estTokens(system ?? "") + estTokens(userContent),
+    local_completion: exact ? u.completion_tokens : estTokens(completion),
+    estimated: !exact,
+    seconds,
+  });
 }
 
 function runProcess(bin, args, { cwd, stdin, timeoutMs, env: extraEnv } = {}) {
@@ -192,7 +254,7 @@ function runProcess(bin, args, { cwd, stdin, timeoutMs, env: extraEnv } = {}) {
     child.on("error", (e) => { clearTimeout(timer); resolve({ launchError: e, out, err, code: null, timedOut, secs: 0 }); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ launchError: null, out, err, code, timedOut, secs: ((Date.now() - started) / 1000).toFixed(0) });
+      resolve({ launchError: null, out, err, code, timedOut, secs: (Date.now() - started) / 1000 });
     });
     if (stdin != null) { child.stdin.end(stdin); }
   });
@@ -212,7 +274,7 @@ const completionSchema = {
   timeout_sec: z.number().int().min(10).max(3600).optional().describe("Default 600 (big local models are slow)."),
 };
 
-const server = new McpServer({ name: "local-executor", version: "1.1.0" });
+const server = new McpServer({ name: "local-executor", version: "1.2.0" });
 
 /* ------------------------------------------------------------------ */
 /* Tool: OpenCode as agentic executor                                  */
@@ -237,6 +299,9 @@ server.registerTool(
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   async ({ task, directory, model, continue_session, timeout_sec }) => {
+    const off = await delegationGate();
+    if (off) return off;
+
     const cwd = path.resolve(directory);
     try {
       const st = await stat(cwd);
@@ -261,11 +326,21 @@ server.registerTool(
     }
     const header = r.timedOut
       ? `⚠️ OpenCode killed after ${timeout_sec ?? 900}s timeout. Partial output below — verify repo state with git status/diff.`
-      : `OpenCode exited ${r.code} in ${r.secs}s (model: ${modelRef ?? "opencode default"}, cwd: ${cwd}).`;
+      : `OpenCode exited ${r.code} in ${Math.round(r.secs)}s (model: ${modelRef ?? "opencode default"}, cwd: ${cwd}).`;
     const body = [header, "", "--- output ---", tail(r.out.trim() || "(no stdout)")];
     if (r.code !== 0 && r.err.trim()) body.push("", "--- stderr ---", tail(r.err.trim(), 10_000));
     body.push("", `Next step for orchestrator: run \`git -C ${cwd} diff\` (or inspect changed files) and verify against the acceptance criteria before accepting.`);
-    return r.code === 0 || r.timedOut ? text(body.join("\n")) : errText(body.join("\n"));
+
+    const res = r.code === 0 || r.timedOut ? text(body.join("\n")) : errText(body.join("\n"));
+    // OpenCode doesn't expose its token usage through `opencode run`; estimate from what went in/out.
+    return withLedger(res, {
+      tool: "delegate_to_opencode",
+      model: modelRef ?? "opencode default",
+      local_prompt: estTokens(task),
+      local_completion: estTokens(r.out),
+      estimated: true,
+      seconds: r.secs,
+    });
   }
 );
 
@@ -289,8 +364,10 @@ server.registerTool(
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   async (args) => {
+    const off = await delegationGate();
+    if (off) return off;
     try {
-      return await completeViaServer(BACKENDS.lmstudio, args);
+      return await completeViaServer(BACKENDS.lmstudio, "delegate_to_lmstudio", args);
     } catch (e) {
       return errText(`delegate_to_lmstudio failed: ${e.message}${unreachableHint(BACKENDS.lmstudio, e)}`);
     }
@@ -335,7 +412,11 @@ async function completeViaMlxCli({ task, files, system, model, temperature, max_
   if (r.timedOut) throw new Error(`mlx_lm.generate killed after ${timeout_sec ?? 600}s.`);
   if (r.code !== 0) throw new Error(`mlx_lm.generate exited ${r.code}:\n${tail(r.err.trim(), 4000)}`);
 
-  // mlx_lm.generate (verbose) prints: ========== / text / ========== / Prompt:… / Generation:… / Peak memory:…
+  // mlx_lm.generate (verbose) prints: ========== / text / ========== / Prompt: N tokens… / Generation: N tokens… / Peak memory…
+  const promptTok = Number(r.out.match(/^Prompt:\s+(\d+)\s+tokens/m)?.[1]);
+  const genTok = Number(r.out.match(/^Generation:\s+(\d+)\s+tokens/m)?.[1]);
+  const exact = Number.isFinite(promptTok) && Number.isFinite(genTok);
+
   let completion = r.out;
   const parts = completion.split(/^=+\s*$/m);
   if (parts.length >= 3) completion = parts[1];
@@ -345,7 +426,16 @@ async function completeViaMlxCli({ task, files, system, model, temperature, max_
     .join("\n")
     .trim();
 
-  return finishCompletion({ modelLabel: `mlx-cli:${modelId}`, completion, usage: ` (${r.secs}s)`, output_file });
+  const usage = exact ? ` (${promptTok} in / ${genTok} out, ${Math.round(r.secs)}s)` : ` (${Math.round(r.secs)}s)`;
+  const res = await finishCompletion({ modelLabel: `mlx-cli:${modelId}`, completion, usage, output_file });
+  return withLedger(res, {
+    tool: "delegate_to_mlx",
+    model: `mlx-cli:${modelId}`,
+    local_prompt: exact ? promptTok : estTokens(system ?? "") + estTokens(prompt),
+    local_completion: exact ? genTok : estTokens(completion),
+    estimated: !exact,
+    seconds: r.secs,
+  });
 }
 
 server.registerTool(
@@ -366,9 +456,11 @@ server.registerTool(
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   async ({ mode, ...args }) => {
+    const off = await delegationGate();
+    if (off) return off;
     try {
       if (mode === "cli") return await completeViaMlxCli(args);
-      return await completeViaServer(BACKENDS.mlx, args);
+      return await completeViaServer(BACKENDS.mlx, "delegate_to_mlx", args);
     } catch (e) {
       const hint = mode === "cli" ? "" : unreachableHint(BACKENDS.mlx, e);
       return errText(`delegate_to_mlx failed: ${e.message}${hint}`);
@@ -524,12 +616,14 @@ server.registerTool(
   "local_status",
   {
     title: "Local executor status",
-    description: "Check which local backends are reachable right now (LM Studio, MLX server, OpenCode binary) and which models they expose. Call this before delegating if unsure what is running.",
+    description: "Check which local backends are reachable right now (LM Studio, MLX server, OpenCode binary), which models they expose, and whether delegation is switched on for this session. Call this before delegating if unsure what is running.",
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async () => {
     const lines = [];
+    const off = await delegationGate();
+    lines.push(off ? "⛔ Delegation: OFF for this session (/local-executor:on to re-enable)" : "🟢 Delegation: on");
     for (const b of [BACKENDS.lmstudio, BACKENDS.mlx]) {
       try {
         const ids = await listModels(b);
@@ -549,8 +643,44 @@ server.registerTool(
 );
 
 /* ------------------------------------------------------------------ */
+/* Tool: token ledger                                                  */
+/* ------------------------------------------------------------------ */
+server.registerTool(
+  "local_stats",
+  {
+    title: "Local delegation token stats",
+    description:
+      "Report how much work was routed to local models: tokens handled locally (exact where the backend reports usage, " +
+      "estimated for OpenCode), tokens returned into Claude's context, and the net kept out. scope \"session\" (default) " +
+      "covers this Claude Code session; \"all\" reads the persisted ledger across sessions.",
+    inputSchema: {
+      scope: z.enum(["session", "all"]).optional().describe("Default \"session\"."),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async ({ scope }) => {
+    if (scope !== "all") {
+      return text(formatSummary("This session", summarize(sessionEntries)) + `\n\nLedger file: ${LEDGER_FILE}`);
+    }
+    const entries = readLedger(LEDGER_FILE);
+    const sessions = groupBySession(entries);
+    const out = [formatSummary(`All time (${sessions.size} session${sessions.size === 1 ? "" : "s"})`, summarize(entries)), ""];
+    const recent = [...sessions.entries()].slice(-5);
+    if (recent.length) {
+      out.push("Recent sessions:");
+      for (const [id, es] of recent) {
+        const s = summarize(es);
+        out.push(`  ${id}${id === SESSION_ID ? " (current)" : ""}: ${s.n} delegation${s.n === 1 ? "" : "s"}, ~${s.local >= 1000 ? (s.local / 1000).toFixed(1) + "k" : s.local} local, net ≈ ${s.net >= 1000 ? (s.net / 1000).toFixed(1) + "k" : s.net}`);
+      }
+    }
+    out.push("", `Ledger file: ${LEDGER_FILE}`);
+    return text(out.join("\n"));
+  }
+);
+
+/* ------------------------------------------------------------------ */
 
 await server.connect(new StdioServerTransport());
 console.error(
-  `local-executor MCP up — LM Studio: ${BACKENDS.lmstudio.baseUrl}, MLX: ${BACKENDS.mlx.baseUrl}, OpenCode: ${OPENCODE.bin}${OPENCODE.model ? " (" + OPENCODE.model + ")" : ""}`
+  `local-executor MCP up — LM Studio: ${BACKENDS.lmstudio.baseUrl}, MLX: ${BACKENDS.mlx.baseUrl}, OpenCode: ${OPENCODE.bin}${OPENCODE.model ? " (" + OPENCODE.model + ")" : ""}, state: ${STATE_DIR}`
 );

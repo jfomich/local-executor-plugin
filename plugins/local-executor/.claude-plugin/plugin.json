@@ -2,11 +2,20 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "local-executor",
   "displayName": "Local Executor",
-  "version": "1.1.0",
-  "description": "Keep Claude as the orchestrator; delegate mechanical, well-specified coding work to local models via OpenCode, LM Studio, or Apple MLX (mlx-lm). Ships the MCP server, a delegation-policy skill, a verifier subagent, and a post-delegation git-diff hook.",
-  "author": { "name": "John" },
+  "version": "1.2.0",
+  "description": "Keep Claude as the orchestrator; delegate mechanical, well-specified coding work to local models via OpenCode, LM Studio, or Apple MLX (mlx-lm). Ships the MCP server, a delegation-policy skill, a verifier subagent, git-diff + session-switch hooks, /on /off /stats commands, and a token-savings ledger.",
+  "author": {
+    "name": "John"
+  },
   "license": "MIT",
-  "keywords": ["local-llm", "mlx", "lm-studio", "opencode", "delegation", "apple-silicon"],
+  "keywords": [
+    "local-llm",
+    "mlx",
+    "lm-studio",
+    "opencode",
+    "delegation",
+    "apple-silicon"
+  ],
   "userConfig": {
     "lmstudio_model": {
       "type": "string",

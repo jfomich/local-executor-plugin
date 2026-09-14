@@ -2,13 +2,15 @@
   "mcpServers": {
     "exec": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/server/server.mjs"],
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/server.mjs"
+      ],
       "env": {
         "LMSTUDIO_MODEL": "${user_config.lmstudio_model}",
         "OPENCODE_MODEL": "${user_config.opencode_model}",
         "MLX_BASE_URL": "${user_config.mlx_base_url}",
         "MLX_MODEL": "${user_config.mlx_model}",
-        "MLX_STATE_DIR": "${CLAUDE_PLUGIN_DATA}/mlx"
+        "LOCAL_EXEC_STATE_DIR": "${CLAUDE_PLUGIN_DATA}"
       }
     }
   }
