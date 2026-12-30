@@ -2,6 +2,8 @@
 
 Claude Code stays the orchestrator (planning, specs, review). This plugin gives it local executors for the mechanical work, so your subscription tokens go to judgment and your Mac's unified memory goes to the grind.
 
+> **Status:** in active development. Tool names, defaults and behavior may still change between versions.
+
 | Component | What it does |
 |---|---|
 | **MCP server** (`server/server.mjs`) | 8 tools bridging Claude Code to OpenCode, LM Studio, and Apple MLX (`mlx-lm`) |
@@ -40,7 +42,7 @@ Node 18+ is required for the MCP server (Claude Code already needs it).
 **From this repo as a marketplace** (private repos work as long as `git clone` of the repo works from your shell):
 
 ```
-/plugin marketplace add <your-github-user>/local-executor-plugin
+/plugin marketplace add jfomich/local-executor-plugin
 /plugin install local-executor@local-executor-plugin
 ```
 
