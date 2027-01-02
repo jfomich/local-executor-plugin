@@ -13,7 +13,7 @@ A Claude Code plugin marketplace with one plugin: **[local-executor](plugins/loc
 
 ## Why it works this way
 
-- **Claude plans and reviews; the local model does the typing.** Planning, writing the spec and checking the result stay with Claude Code. Mechanical, well-specified work (bulk renames, boilerplate, test scaffolds, format conversions) goes to a model running on your own Mac, so subscription tokens go to judgment and unified memory goes to the grind.
+- **Claude plans and reviews; the local model does the typing.** Planning, writing the spec and checking the result stay with Claude Code. Mechanical, well-specified work (bulk renames, boilerplate, test scaffolds, format conversions) goes to a model running on your own machine, so subscription tokens go to judgment and unified memory goes to the grind.
 - **Two kinds of executor, because they have different contracts.** OpenCode is agentic: it runs headlessly in a directory and really edits files and runs commands. LM Studio and MLX are plain text in, text out. The skill picks between them per task instead of forcing one shape on everything.
 - **Nothing is accepted without verification.** The executor is the smaller model, so every result ends with a reminder to check it, and after each OpenCode run a `PostToolUse` hook puts `git status` and `git diff --stat` for the touched directory in front of Claude. The bundled subagent runs the whole spec, delegate, verify, report loop in its own context.
 - **The orchestrator's context is protected.** Results are capped at about 60k characters (tail kept, with a truncation marker), big generations can go to `output_file`, and the subagent keeps executor chatter out of the main window.

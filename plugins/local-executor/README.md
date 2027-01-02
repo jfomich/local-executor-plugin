@@ -1,6 +1,6 @@
 # local-executor — Claude Code plugin
 
-Claude Code stays the orchestrator (planning, specs, review). This plugin gives it local executors for the mechanical work, so your subscription tokens go to judgment and your Mac's unified memory goes to the grind.
+Claude Code stays the orchestrator (planning, specs, review). This plugin gives it local executors for the mechanical work, so your subscription tokens go to judgment and your local machine goes to the grind.
 
 > **Status:** in active development. Tool names, defaults and behavior may still change between versions.
 
@@ -19,11 +19,21 @@ Claude Code stays the orchestrator (planning, specs, review). This plugin gives 
 |---|---|---|
 | **OpenCode** | `delegate_to_opencode` | The agentic executor. `opencode run` headlessly in a directory on a local model — it actually edits files and runs commands. |
 | **LM Studio** | `delegate_to_lmstudio`, `lmstudio_models` | One completion from LM Studio's OpenAI-compatible server (`localhost:1234/v1`). Pure text in/out. |
-| **MLX** | `delegate_to_mlx`, `mlx_models`, `mlx_server` | Same contract as LM Studio but straight against `mlx-lm`. `mlx_server` starts/stops a managed `mlx_lm.server`; `delegate_to_mlx` has a `mode: "cli"` that runs `mlx_lm.generate` directly with no server. |
+| **MLX** | `delegate_to_mlx`, `mlx_models`, `mlx_server` | Same contract as LM Studio but straight against `mlx-lm`. **Apple Silicon only** — on Windows these tools report that and point you at LM Studio / OpenCode. `mlx_server` starts/stops a managed `mlx_lm.server`; `delegate_to_mlx` has a `mode: "cli"` that runs `mlx_lm.generate` directly with no server. |
 | — | `local_status` | What's reachable right now, which models each backend exposes, and whether delegation is on for this session. |
 | — | `local_stats` | Token ledger for this session (`scope: "all"` for the persisted history). |
 
-## Prerequisites (macOS, Apple Silicon)
+## Prerequisites
+
+**Windows** (OpenCode + LM Studio only — MLX is Apple Silicon only, and its tools report that plainly):
+
+```powershell
+# LM Studio: install the app, load a model, Developer tab → Start Server (port 1234)
+# OpenCode (agentic executor)
+npm install -g opencode-ai
+```
+
+**macOS, Apple Silicon** (adds MLX):
 
 ```bash
 # LM Studio: install the app, load a model, Developer tab → Start Server (port 1234)
@@ -35,7 +45,7 @@ brew install sst/tap/opencode
 pip install mlx-lm          # or: uv tool install mlx-lm
 ```
 
-Node 18+ is required for the MCP server (Claude Code already needs it).
+Node 18+ is required for the MCP server (Claude Code already needs it). On Windows, `opencode` installed via npm is a `.cmd` shim — the server spawns it through `cmd.exe` automatically.
 
 ## Install
 
@@ -61,7 +71,7 @@ Edits to `SKILL.md` apply live; edits to hooks, `.mcp.json`, agents, or the serv
 
 ## Point OpenCode at your local models
 
-`~/.config/opencode/opencode.json` — one provider per backend. Verify the exact model ids afterwards with `opencode models lmstudio` / `opencode models mlx`; they must match what each server's `/v1/models` reports.
+`~/.config/opencode/opencode.json` on macOS/Linux, `%APPDATA%\opencode\opencode.json` on Windows — one provider per backend. Verify the exact model ids afterwards with `opencode models lmstudio` / `opencode models mlx`; they must match what each server's `/v1/models` reports.
 
 ```json
 {

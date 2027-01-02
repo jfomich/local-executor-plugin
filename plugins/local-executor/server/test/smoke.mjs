@@ -60,19 +60,6 @@ const fakeLms = await fakeOpenAI(LMS_PORT, ["openai/gpt-oss-120b", "bonsai-27b"]
 const fakeMlx = await fakeOpenAI(MLX_PORT, ["mlx-community/fake-model-4bit"], "MLX");
 
 /* ---------- fake binaries ---------- */
-await writeFile(path.join(fakebin, "opencode"), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi\necho "FAKE-OPENCODE args: $@"\necho "cwd: $(pwd)"\n`);
-
-// fake mlx_lm.generate: reads prompt from stdin, prints in mlx_lm's verbose format
-await writeFile(path.join(fakebin, "mlx_lm.generate"), `#!/bin/bash
-PROMPT=$(cat)
-echo "=========="
-echo "GEN-CLI(model=$2): \${PROMPT:0:40}"
-echo "=========="
-echo "Prompt: 12 tokens, 100.0 tokens-per-sec"
-echo "Generation: 8 tokens, 20.0 tokens-per-sec"
-echo "Peak memory: 1.0 GB"
-`);
-
 // fake mlx_lm.server: a tiny OpenAI-compatible server on --port that stays up until killed
 await writeFile(path.join(fakebin, "fake-mlx-server.mjs"), `
 import http from "node:http";
@@ -85,18 +72,50 @@ setTimeout(() => {
   }).listen(port, "127.0.0.1", () => console.log("fake mlx_lm.server listening", port));
 }, 1500); // simulate load time
 `);
-await writeFile(path.join(fakebin, "mlx_lm.server"), `#!/bin/bash\nexec node "${path.join(fakebin, "fake-mlx-server.mjs")}" "$@"\n`);
-for (const f of ["opencode", "mlx_lm.generate", "mlx_lm.server"]) await chmod(path.join(fakebin, f), 0o755);
+const IS_WIN = process.platform === "win32";
+// On Windows, extensionless bash fakes cannot be spawned (ENOENT), so use
+// Node fakes behind .cmd shims and point the *_BIN env vars at the shims.
+// On POSIX keep the bash fakes on PATH as before.
+const fakeEnv = {};
+if (IS_WIN) {
+  const shim = (name, script) => {
+    const cmd = path.join(fakebin, `${name}.cmd`);
+    return writeFile(cmd, `@node "%~dp0${script}" %*\r\n`);
+  };
+  await writeFile(path.join(fakebin, "opencode-fake.mjs"), `if (process.argv[2] === "--version") { console.log("0.0.0-fake"); process.exit(0); }\nconsole.log("FAKE-OPENCODE args:", process.argv.slice(2).join(" "));\nconsole.log("cwd:", process.cwd());\n`);
+  await writeFile(path.join(fakebin, "generate-fake.mjs"), `let prompt = "";\nprocess.stdin.on("data", (d) => (prompt += d)).on("end", () => {\n  const model = process.argv[3] ?? "";\n  console.log("==========");\n  console.log("GEN-CLI(model=" + model + "): " + prompt.slice(0, 40));\n  console.log("==========");\n  console.log("Prompt: 12 tokens, 100.0 tokens-per-sec");\n  console.log("Generation: 8 tokens, 20.0 tokens-per-sec");\n  console.log("Peak memory: 1.0 GB");\n});\n`);
+  await shim("opencode", "opencode-fake.mjs");
+  await shim("mlx_lm.generate", "generate-fake.mjs");
+  await shim("mlx_lm.server", "fake-mlx-server.mjs");
+  fakeEnv.OPENCODE_BIN = path.join(fakebin, "opencode.cmd");
+  fakeEnv.MLX_GENERATE_BIN = path.join(fakebin, "mlx_lm.generate.cmd");
+  fakeEnv.MLX_SERVER_BIN = path.join(fakebin, "mlx_lm.server.cmd");
+} else {
+  await writeFile(path.join(fakebin, "opencode"), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi\necho "FAKE-OPENCODE args: $@"\necho "cwd: $(pwd)"\n`);
+  await writeFile(path.join(fakebin, "mlx_lm.generate"), `#!/bin/bash
+PROMPT=$(cat)
+echo "=========="
+echo "GEN-CLI(model=$2): \${PROMPT:0:40}"
+echo "=========="
+echo "Prompt: 12 tokens, 100.0 tokens-per-sec"
+echo "Generation: 8 tokens, 20.0 tokens-per-sec"
+echo "Peak memory: 1.0 GB"
+`);
+  await writeFile(path.join(fakebin, "mlx_lm.server"), `#!/bin/bash\nexec node "${path.join(fakebin, "fake-mlx-server.mjs")}" "$@"\n`);
+  for (const f of ["opencode", "mlx_lm.generate", "mlx_lm.server"]) await chmod(path.join(fakebin, f), 0o755);
+}
 
 /* ---------- drive the MCP server over stdio ---------- */
 const child = spawn("node", [serverPath], {
   cwd: pluginRoot,
   env: {
     ...process.env,
-    PATH: `${fakebin}:${process.env.PATH}`,
+    PATH: `${fakebin}${path.delimiter}${process.env.PATH}`,
+    ...fakeEnv,
     LMSTUDIO_BASE_URL: `http://127.0.0.1:${LMS_PORT}/v1`,
     MLX_BASE_URL: `http://127.0.0.1:${MLX_MANAGED_PORT}/v1`, // start unreachable; mlx_server start brings it up
     LOCAL_EXEC_STATE_DIR: stateDir,
+    LOCAL_EXEC_ALLOW_MLX: "1", // exercise MLX tools against fakes on Windows, where real mlx-lm is unavailable
     OPENCODE_MODEL: "lmstudio/openai/gpt-oss-120b",
     LMSTUDIO_MODEL: "",
     MLX_MODEL: "",

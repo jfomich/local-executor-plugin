@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-12-30
+- Windows support: `.cmd`/`.bat` shims (npm-installed `opencode`, venv entry points) now spawn through `cmd.exe` instead of throwing `EINVAL` on modern Node; native `.exe` files still spawn directly.
+- Windows: timeout kills and `mlx_server stop` now kill the whole process tree (`taskkill /T /F`) so shell wrappers don't orphan the real child.
+- Windows: MLX tools report plainly that mlx-lm is Apple Silicon only and point at LM Studio / OpenCode, instead of failing with a misleading install hint; `local_status` shows MLX as not supported rather than unreachable.
+- Smoke test runs on Windows (Node fakes behind `.cmd` shims, `path.delimiter` for PATH) — previously 13 failures; now all pass.
+- Docs: Windows prerequisites (LM Studio + `npm i -g opencode-ai`), Windows OpenCode config path, Windows note in the delegation skill.
+
 ## 1.2.0 — 2026-09-13
 - Session switch: `/local-executor:off` / `/local-executor:on` commands, enforced by the server and a `PreToolUse` hook; `SessionStart` hook resets to on for fresh sessions.
 - Token ledger: every delegation logged to `ledger.jsonl`; exact usage from LM Studio / `mlx_lm.server` / `mlx_lm.generate` stats, estimated for OpenCode; running session footer on every result; new `local_stats` tool and `/local-executor:stats` command.

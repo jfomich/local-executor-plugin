@@ -33,7 +33,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { readFile, writeFile, appendFile, stat, mkdir, unlink, open } from "node:fs/promises";
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import path from "node:path";
 import { stateDir, offFlagPath, ledgerPath } from "../scripts/lib/state.mjs";
 import { estTokens, summarize, footer, formatSummary, readLedger, groupBySession } from "../scripts/lib/ledger.mjs";
@@ -46,6 +46,17 @@ const env = (k, d = null) => {
   const v = process.env[k];
   return v == null || v.trim() === "" || v.includes("${") ? d : v.trim();
 };
+
+// Windows: spawning .cmd/.bat shims (npm-installed opencode, venv entry
+// points) without a shell throws EINVAL on modern Node. Native .exe files
+// spawn directly; shims go through cmd.exe with args pre-quoted (shell:true
+// alone concatenates args unescaped).
+const IS_WIN = process.platform === "win32";
+const cmdQuote = (a) => /[\s"&|<>^%!()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a;
+function spawnShell(bin, args, opts) {
+  if (!IS_WIN || /\.(exe|com|msi)$/i.test(bin)) return spawn(bin, args, opts);
+  return spawn(bin, args.map(cmdQuote), { ...opts, shell: true });
+}
 
 const STATE_DIR = stateDir();
 const OFF_FLAG = offFlagPath();
@@ -98,6 +109,26 @@ function tail(s, n = MAX_RETURN_CHARS) {
   return `[... truncated ${s.length - n} chars ...]\n` + s.slice(-n);
 }
 
+/** Kill a child and, on Windows, its whole tree (shell wrappers orphan children). */
+function killTree(child) {
+  if (!child?.pid) return;
+  if (IS_WIN) {
+    try { execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}
+  } else {
+    try { child.kill("SIGKILL"); } catch {}
+  }
+}
+
+/** MLX (mlx-lm) is Apple Silicon only. On Windows, say so plainly instead of
+ *  failing with a misleading "install mlx-lm" hint. The smoke test sets
+ *  LOCAL_EXEC_ALLOW_MLX=1 to exercise the MLX tools against fakes. */
+function mlxWindowsErr() {
+  if (!IS_WIN || process.env.LOCAL_EXEC_ALLOW_MLX === "1") return null;
+  return errText(
+    "MLX is not available on Windows — mlx-lm runs on Apple Silicon only. " +
+      "Use delegate_to_lmstudio (LM Studio) or delegate_to_opencode instead."
+  );
+}
 /** Session switch — refuse delegation while the off-flag exists. */
 async function delegationGate() {
   try {
@@ -239,14 +270,14 @@ function runProcess(bin, args, { cwd, stdin, timeoutMs, env: extraEnv } = {}) {
     let err = "";
     let timedOut = false;
     const started = Date.now();
-    const child = spawn(bin, args, {
+    const child = spawnShell(bin, args, {
       cwd,
       env: { ...process.env, ...(extraEnv ?? {}) },
       stdio: [stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killTree(child);
     }, timeoutMs);
 
     child.stdout.on("data", (d) => { out += d; if (out.length > 400_000) out = out.slice(-400_000); });
@@ -274,7 +305,7 @@ const completionSchema = {
   timeout_sec: z.number().int().min(10).max(3600).optional().describe("Default 600 (big local models are slow)."),
 };
 
-const server = new McpServer({ name: "local-executor", version: "1.2.0" });
+const server = new McpServer({ name: "local-executor", version: "1.3.0" });
 
 /* ------------------------------------------------------------------ */
 /* Tool: OpenCode as agentic executor                                  */
@@ -321,7 +352,8 @@ server.registerTool(
     if (r.launchError) {
       return errText(
         `Failed to launch \`${OPENCODE.bin}\`: ${r.launchError.message}\n` +
-          `Is OpenCode installed and on PATH? (brew install sst/tap/opencode or npm i -g opencode-ai)`
+          `Is OpenCode installed and on PATH? ` +
+          (IS_WIN ? `(npm i -g opencode-ai)` : `(brew install sst/tap/opencode or npm i -g opencode-ai)`)
       );
     }
     const header = r.timedOut
@@ -458,6 +490,8 @@ server.registerTool(
   async ({ mode, ...args }) => {
     const off = await delegationGate();
     if (off) return off;
+    const win = mlxWindowsErr();
+    if (win) return win;
     try {
       if (mode === "cli") return await completeViaMlxCli(args);
       return await completeViaServer(BACKENDS.mlx, "delegate_to_mlx", args);
@@ -477,6 +511,8 @@ server.registerTool(
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async () => {
+    const win = mlxWindowsErr();
+    if (win) return win;
     try {
       const ids = await listModels(BACKENDS.mlx);
       return text(ids.length ? `Models on ${BACKENDS.mlx.baseUrl}:\n- ${ids.join("\n- ")}` : `MLX server reachable at ${BACKENDS.mlx.baseUrl} but reports no models.`);
@@ -556,14 +592,24 @@ server.registerTool(
           ? `No managed mlx_lm.server pid, but something answers at ${BACKENDS.mlx.baseUrl} — it was started outside this tool; stop it manually.`
           : "No managed mlx_lm.server running.");
       }
-      try { process.kill(pid, "SIGTERM"); } catch {}
+      try {
+        // On Windows, process.kill only terminates the direct child — a .cmd
+        // or script launcher would orphan the real server. Kill the tree.
+        if (IS_WIN) {
+          execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+        } else {
+          process.kill(pid, "SIGTERM");
+        }
+      } catch {}
       for (let i = 0; i < 20 && pidAlive(pid); i++) await sleep(500);
-      if (pidAlive(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} await sleep(500); }
+      if (pidAlive(pid)) killTree({ pid });
       await unlink(MLX.pidFile).catch(() => {});
       return text(`Stopped mlx_lm.server (pid ${pid}).`);
     }
 
     // action === "start"
+    const win = mlxWindowsErr();
+    if (win) return win;
     const reach = await serverReachable();
     if (reach.ok) {
       return text(`mlx_lm.server already answering at ${BACKENDS.mlx.baseUrl} (models: ${reach.models.join(", ") || "none reported"}). Stop it first to load a different model.`);
@@ -577,7 +623,7 @@ server.registerTool(
 
     let child;
     try {
-      child = spawn(MLX.serverBin, args, { detached: true, stdio: ["ignore", logFh.fd, logFh.fd], env: process.env });
+      child = spawnShell(MLX.serverBin, args, { detached: true, stdio: ["ignore", logFh.fd, logFh.fd], env: process.env });
     } catch (e) {
       await logFh.close();
       return errText(`Failed to launch \`${MLX.serverBin}\`: ${e.message}`);
@@ -624,7 +670,7 @@ server.registerTool(
     const lines = [];
     const off = await delegationGate();
     lines.push(off ? "⛔ Delegation: OFF for this session (/local-executor:on to re-enable)" : "🟢 Delegation: on");
-    for (const b of [BACKENDS.lmstudio, BACKENDS.mlx]) {
+    for (const b of [BACKENDS.lmstudio]) {
       try {
         const ids = await listModels(b);
         lines.push(`✅ ${b.label} — ${b.baseUrl} — models: ${ids.join(", ") || "(none loaded)"}${b.model ? ` — default: ${b.model}` : ""}`);
@@ -632,9 +678,23 @@ server.registerTool(
         lines.push(`❌ ${b.label} — ${b.baseUrl} — ${e.message.split("\n")[0]}`);
       }
     }
-    const oc = await new Promise((resolve) =>
-      execFile(OPENCODE.bin, ["--version"], { timeout: 10_000 }, (e, out) => resolve(e ? null : String(out).trim()))
-    );
+    if (IS_WIN && process.env.LOCAL_EXEC_ALLOW_MLX !== "1") {
+      lines.push("⏭️ MLX — not supported on Windows (Apple Silicon only) — use LM Studio / OpenCode");
+    } else {
+      try {
+        const ids = await listModels(BACKENDS.mlx);
+        lines.push(`✅ ${BACKENDS.mlx.label} — ${BACKENDS.mlx.baseUrl} — models: ${ids.join(", ") || "(none loaded)"}${BACKENDS.mlx.model ? ` — default: ${BACKENDS.mlx.model}` : ""}`);
+      } catch (e) {
+        lines.push(`❌ ${BACKENDS.mlx.label} — ${BACKENDS.mlx.baseUrl} — ${e.message.split("\n")[0]}`);
+      }
+    }
+    const oc = await new Promise((resolve) => {
+      const c = spawnShell(OPENCODE.bin, ["--version"], { timeout: 10_000 });
+      let out = "";
+      c.stdout.on("data", (d) => (out += d));
+      c.on("error", () => resolve(null));
+      c.on("close", (code) => resolve(code === 0 ? out.trim() : null));
+    });
     lines.push(oc
       ? `✅ OpenCode — ${OPENCODE.bin} ${oc}${OPENCODE.model ? ` — default model: ${OPENCODE.model}` : " — no OPENCODE_MODEL set"}${OPENCODE.attachUrl ? ` — attach: ${OPENCODE.attachUrl}` : ""}`
       : `❌ OpenCode — \`${OPENCODE.bin}\` not found on PATH`);
