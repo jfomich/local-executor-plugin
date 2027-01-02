@@ -31,6 +31,8 @@ If unsure what's running, call `local_status` first — it also shows whether de
 
 Prefer whichever OpenAI-compatible backend is already up (`local_status` tells you). Don't start a second large model if one is loaded — unified memory is shared.
 
+**Windows:** MLX (mlx-lm) is Apple Silicon only — `delegate_to_mlx`, `mlx_models`, and `mlx_server start` report that and point you at LM Studio / OpenCode. Use `delegate_to_lmstudio` for text work and `delegate_to_opencode` for file edits; don't try to work around the MLX guard.
+
 ## 3. Write the spec (this is where delegation succeeds or fails)
 
 Template for `task`:
